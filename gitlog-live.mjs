@@ -72,6 +72,7 @@ const page = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>git log</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237aa2f7' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='2.4' fill='%237aa2f7' stroke='none'/%3E%3Cpath d='M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2'/%3E%3C/svg%3E">
 <style>
   :root { color-scheme: light dark;
     --bg: light-dark(#f6f7f9, #0f1115); --card: light-dark(#fff, #181b22);
@@ -79,6 +80,22 @@ const page = `<!doctype html>
   body { margin: 0 auto; max-width: 60rem; padding: 1rem;
     background: var(--bg); font: 15px/1.45 system-ui, sans-serif; }
   h1 { font-size: 1.25rem; margin: 0; }
+  .brand { display: flex; align-items: center; gap: .6rem; }
+  .logo { width: 1.9rem; height: 1.9rem; color: var(--accent); fill: none; stroke: currentColor;
+    stroke-width: 1.8; stroke-linecap: round; flex: none; }
+  #live { margin-left: auto; display: flex; align-items: center; gap: .4rem;
+    font: .72rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: .12em; color: var(--muted); }
+  #live::before { content: ''; width: .5rem; height: .5rem; border-radius: 50%; background: currentColor; }
+  body.live #live { color: #3fb950; }
+  body.live #live::before { animation: pulse 1.6s ease-out infinite; }
+  body.live .arc1 { animation: wave 1.6s ease-in-out infinite; }
+  body.live .arc2 { animation: wave 1.6s ease-in-out .3s infinite; }
+  body:not(.live) .arc1, body:not(.live) .arc2 { opacity: .25; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, #3fb950 60%, transparent); }
+    100% { box-shadow: 0 0 0 .5rem transparent; } }
+  @keyframes wave { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { body.live * , body.live #live::before { animation: none !important; } }
   #status, .meta { color: var(--muted); font-size: .85rem; }
   #error { color: #e5534b; white-space: pre-wrap; }
   ul { list-style: none; padding: 0; }
@@ -127,7 +144,8 @@ const page = `<!doctype html>
   .patch-msg { padding: .5rem; color: var(--muted); font-size: .85rem; }
   .patch-msg a { color: var(--accent); }
 </style></head><body>
-<h1 id="title">git log</h1>
+<div class="brand"><svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none"/><path class="arc1" d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4"/><path class="arc2" d="M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/></svg>
+<h1 id="title">git log</h1><span id="live" title="Receiving live updates">OFFLINE</span></div>
 <div id="status">Connecting…</div><div id="error"></div>
 <ul id="log"></ul>
 <script>
@@ -290,8 +308,14 @@ function render() {
   }));
   for (const h of [...expanded]) { expanded.delete(h); showPatch(h); }
 }
+const setLive = (on) => {
+  document.body.classList.toggle('live', on);
+  $('live').textContent = on ? 'LIVE' : 'OFFLINE';
+};
 const events = new EventSource('events');
+events.onopen = () => setLive(true);
 events.onmessage = (event) => {
+  setLive(true);
   data = JSON.parse(event.data);
   if (!data.checked) return;
   fresh.clear();
@@ -299,7 +323,7 @@ events.onmessage = (event) => {
   seen = new Set([...(seen ?? []), ...data.commits.map((c) => c.hash)]);
   render();
 };
-events.onerror = () => { $('status').textContent = 'Connection lost'; };
+events.onerror = () => { setLive(false); $('status').textContent = 'Connection lost'; };
 </script></body></html>`;
 
 try {
