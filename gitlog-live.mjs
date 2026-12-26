@@ -23,25 +23,45 @@ const git = async (...args) =>
     timeout: GIT_TIMEOUT * 1000,
   })).stdout;
 
-let state = { repo: basename(repo), commits: [], checked: null, error: null };
-const clients = new Set();
-const send = (res) => { try { res.write(`data: ${JSON.stringify(state)}\n\n`); } catch {} };
+const clients = new Map(); // response -> selected ref ('' follows HEAD)
+const send = (res, data) => { try { res.write(`data: ${JSON.stringify(data)}\n\n`); } catch {} };
+
+// Omits `commits` if git fails, so the page keeps showing what it has.
+async function snapshot(selected) {
+  const data = { repo: basename(repo) };
+  try {
+    const refs = await git('for-each-ref', '--format=%(refname)%00%(symref)',
+      'refs/heads', 'refs/remotes');
+    // Symbolic refs such as origin/HEAD only duplicate another branch.
+    data.branches = refs.split('\n').map((l) => l.split('\0'))
+      .filter(([name, symref]) => name && !symref).map(([name]) => name);
+    data.head = (await git('rev-parse', '--abbrev-ref', 'HEAD').catch(() => '')).trim();
+    // Only listed refs reach git log, never arbitrary text from the URL.
+    if (selected && !data.branches.includes(selected)) {
+      data.commits = [];
+      data.error = `Branch ${selected} no longer exists`;
+    } else if (!selected && !await git('rev-parse', '--verify', '-q', 'HEAD').catch(() => '')) {
+      data.commits = []; // no commits yet
+    } else {
+      const out = await git('log', '--date-order', `-n${LIMIT}`, '-z',
+        '--format=%h%x1f%an%x1f%ct%x1f%D%x1f%s', selected || 'HEAD', '--');
+      data.commits = out.split('\0').filter(Boolean).map((record) => {
+        const [hash, author, time, refs, subject] = record.split('\x1f');
+        return { hash, author, time: Number(time), subject, refs: refs ? refs.split(', ') : [] };
+      });
+    }
+  } catch (e) {
+    data.error = (e.stderr || e.message).trim();
+  }
+  data.checked = Date.now();
+  return data;
+}
 
 async function refresh() {
-  let error = null;
-  try {
-    const out = await git('log', '--all', '--date-order', `-n${LIMIT}`, '-z',
-      '--format=%h%x1f%an%x1f%ct%x1f%D%x1f%s');
-    state.commits = out.split('\0').filter(Boolean).map((record) => {
-      const [hash, author, time, refs, subject] = record.split('\x1f');
-      return { hash, author, time: Number(time), subject, refs: refs ? refs.split(', ') : [] };
-    });
-  } catch (e) {
-    error = (e.stderr || e.message).trim();
+  for (const selected of new Set(clients.values())) {
+    const data = await snapshot(selected);
+    for (const [res, ref] of clients) if (ref === selected) send(res, data);
   }
-  state.error = error;
-  state.checked = Date.now();
-  clients.forEach(send);
   setTimeout(refresh, INTERVAL * 1000);
 }
 
@@ -97,6 +117,8 @@ const page = `<!doctype html>
   @keyframes wave { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
   @media (prefers-reduced-motion: reduce) { body.live * , body.live #live::before { animation: none !important; } }
   #status, .meta { color: var(--muted); font-size: .85rem; }
+  .picker { display: block; margin: .6rem 0 .3rem; font-size: .85rem; color: var(--muted); }
+  .picker select { font: inherit; max-width: 100%; margin-left: .3rem; }
   #error { color: #e5534b; white-space: pre-wrap; }
   ul { list-style: none; padding: 0; }
   li { background: var(--card); border-radius: 8px; padding: .6rem .8rem;
@@ -146,6 +168,7 @@ const page = `<!doctype html>
 </style></head><body>
 <div class="brand"><svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none"/><path class="arc1" d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4"/><path class="arc2" d="M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/></svg>
 <h1 id="title">git log</h1><span id="live" title="Receiving live updates">OFFLINE</span></div>
+<label class="picker">Branch <select id="branch"></select></label>
 <div id="status">Connecting…</div><div id="error"></div>
 <ul id="log"></ul>
 <script>
@@ -287,8 +310,23 @@ document.addEventListener('keydown', (e) => {
 function escapeHtml(str) {
   return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+const short = (ref) => ref.replace('refs/heads/', '').replace('refs/remotes/', '');
+function renderPicker() {
+  const head = data.head === 'HEAD' ? 'detached HEAD' : data.head;
+  const options = [new Option('Checked out' + (head ? ' (' + head + ')' : ''), '')];
+  for (const ref of data.branches ?? []) options.push(new Option(short(ref), ref));
+  if (selected && !data.branches?.includes(selected)) options.push(new Option(short(selected), selected));
+  // Rebuild only on change, so a refresh does not close an open dropdown.
+  const key = JSON.stringify(options.map((o) => [o.text, o.value]));
+  if ($('branch').dataset.key !== key) {
+    $('branch').replaceChildren(...options);
+    $('branch').dataset.key = key;
+  }
+  $('branch').value = selected;
+}
 function render() {
-  if (!data || !data.commits) return;
+  if (!data) return;
+  renderPicker();
   document.title = data.repo + ' · git log';
   $('title').textContent = data.repo;
   $('status').textContent = data.checked
@@ -312,18 +350,38 @@ const setLive = (on) => {
   document.body.classList.toggle('live', on);
   $('live').textContent = on ? 'LIVE' : 'OFFLINE';
 };
-const events = new EventSource('events');
-events.onopen = () => setLive(true);
-events.onmessage = (event) => {
-  setLive(true);
-  data = JSON.parse(event.data);
-  if (!data.checked) return;
+let selected = new URLSearchParams(location.search).get('branch') ?? '';
+let events;
+function connect() {
+  events?.close();
+  data = seen = undefined;
+  expanded.clear();
   fresh.clear();
-  if (seen) data.commits.forEach((c) => seen.has(c.hash) || fresh.add(c.hash));
-  seen = new Set([...(seen ?? []), ...data.commits.map((c) => c.hash)]);
-  render();
+  $('log').replaceChildren();
+  $('error').textContent = '';
+  $('status').textContent = 'Loading…';
+  events = new EventSource('events?branch=' + encodeURIComponent(selected));
+  events.onopen = () => setLive(true);
+  events.onmessage = (event) => {
+    setLive(true);
+    const next = JSON.parse(event.data);
+    const commits = next.commits ?? data?.commits ?? [];
+    // A checkout changes the whole list: don't flash it all as new.
+    if (!selected && data && next.head !== data.head) seen = undefined;
+    fresh.clear();
+    if (seen) commits.forEach((c) => seen.has(c.hash) || fresh.add(c.hash));
+    if (next.commits) seen = new Set([...(seen ?? []), ...commits.map((c) => c.hash)]);
+    data = { ...next, commits, branches: next.branches ?? data?.branches };
+    render();
+  };
+  events.onerror = () => { setLive(false); $('status').textContent = 'Connection lost'; };
+}
+$('branch').onchange = () => {
+  selected = $('branch').value;
+  history.replaceState(null, '', selected ? '?branch=' + encodeURIComponent(selected) : location.pathname);
+  connect();
 };
-events.onerror = () => { setLive(false); $('status').textContent = 'Connection lost'; };
+connect();
 </script></body></html>`;
 
 try {
@@ -334,16 +392,17 @@ try {
   process.exit(1);
 }
 
-setInterval(() => clients.forEach((r) => { try { r.write(': ping\n\n'); } catch {} }), 25_000).unref();
+setInterval(() => clients.forEach((_, r) => { try { r.write(': ping\n\n'); } catch {} }), 25_000).unref();
 
 createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
-  if (req.url === '/events') {
+  if (url.pathname === '/events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-    clients.add(res);
+    const selected = url.searchParams.get('branch') ?? '';
+    clients.set(res, selected);
     res.write(': connected\n\n');
     req.on('close', () => clients.delete(res));
-    send(res);
+    send(res, await snapshot(selected));
     return;
   }
   if (url.pathname === '/') {
