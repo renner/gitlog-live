@@ -26,6 +26,28 @@ const git = async (...args) =>
 const clients = new Map(); // response -> selected ref ('' follows HEAD)
 const send = (res, data) => { try { res.write(`data: ${JSON.stringify(data)}\n\n`); } catch {} };
 
+// [commit time, lines added, lines removed] for each recent commit on a branch.
+// Diffing is the slow part, so results are cached until the branch tip moves.
+const activityCache = new Map(); // tip hash -> rows
+async function activity(ref) {
+  const tip = (await git('rev-parse', '--verify', ref)).trim();
+  if (!activityCache.has(tip)) {
+    // A few spare days, so the 30-day window is complete in any time zone.
+    const out = await git('log', '--since=32.days', '--numstat', '--format=%x01%ct', tip, '--');
+    if (activityCache.size >= 20) activityCache.clear();
+    activityCache.set(tip, out.split('\x01').slice(1).map((record) => {
+      const [time, ...files] = record.split('\n');
+      let added = 0, removed = 0;
+      for (const [a, r] of files.filter(Boolean).map((f) => f.split('\t'))) {
+        added += Number(a) || 0; // binary files show '-'
+        removed += Number(r) || 0;
+      }
+      return [Number(time), added, removed];
+    }));
+  }
+  return activityCache.get(tip);
+}
+
 // Omits `commits` if git fails, so the page keeps showing what it has.
 async function snapshot(selected) {
   const data = { repo: basename(repo) };
@@ -42,6 +64,7 @@ async function snapshot(selected) {
       data.error = `Branch ${selected} no longer exists`;
     } else if (!selected && !await git('rev-parse', '--verify', '-q', 'HEAD').catch(() => '')) {
       data.commits = []; // no commits yet
+      data.activity = [];
     } else {
       const out = await git('log', '--date-order', `-n${LIMIT}`, '-z',
         '--format=%h%x1f%an%x1f%ct%x1f%D%x1f%s', selected || 'HEAD', '--');
@@ -49,6 +72,7 @@ async function snapshot(selected) {
         const [hash, author, time, refs, subject] = record.split('\x1f');
         return { hash, author, time: Number(time), subject, refs: refs ? refs.split(', ') : [] };
       });
+      data.activity = await activity(selected || 'HEAD');
     }
   } catch (e) {
     data.error = (e.stderr || e.message).trim();
@@ -119,6 +143,17 @@ const page = `<!doctype html>
   #status, .meta { color: var(--muted); font-size: .85rem; }
   .picker { display: block; margin: .6rem 0 .3rem; font-size: .85rem; color: var(--muted); }
   .picker select { font: inherit; max-width: 100%; margin-left: .3rem; }
+  #stats { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .6rem; }
+  #stats[hidden] { display: none; }
+  .stat { background: var(--card); border-radius: 8px; padding: .4rem .8rem; }
+  .stat span { display: block; color: var(--muted); font-size: .75rem; }
+  .stat b { font-size: 1.25rem; font-weight: 600; white-space: nowrap; }
+  .spark { flex: 1; min-width: 14rem; }
+  .spark svg { display: block; width: 100%; height: 2rem; }
+  .spark .bar { fill: var(--accent); }
+  .spark .base { fill: var(--muted); opacity: .35; }
+  .spark .hit { fill: transparent; }
+  .spark g:hover .hit { fill: var(--muted); opacity: .2; }
   #error { color: #e5534b; white-space: pre-wrap; }
   ul { list-style: none; padding: 0; }
   li { background: var(--card); border-radius: 8px; padding: .6rem .8rem;
@@ -170,6 +205,12 @@ const page = `<!doctype html>
 <h1 id="title">git log</h1><span id="live" title="Receiving live updates">OFFLINE</span></div>
 <label class="picker">Branch <select id="branch"></select></label>
 <div id="status">Connecting…</div><div id="error"></div>
+<div id="stats" hidden>
+  <div class="stat"><span>Commits today</span><b id="today"></b></div>
+  <div class="stat"><span>Commits, 7 days</span><b id="week"></b></div>
+  <div class="stat"><span>Lines, 7 days</span><b id="lines"></b></div>
+  <div class="stat spark"><span>Commits per day, 30 days</span><svg id="spark" viewBox="0 0 300 32" preserveAspectRatio="none" role="img"></svg></div>
+</div>
 <ul id="log"></ul>
 <script>
 let data, seen, expanded = new Set();
@@ -324,8 +365,48 @@ function renderPicker() {
   }
   $('branch').value = selected;
 }
+const svg = (tag, attrs) => {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+  return node;
+};
+const DAYS = 30;
+// Calendar days in the browser's time zone; index DAYS - 1 is today.
+const dayNumber = (d) => Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 864e5);
+function renderStats() {
+  $('stats').hidden = !data.activity;
+  if (!data.activity) return;
+  const today = dayNumber(new Date());
+  const counts = Array(DAYS).fill(0);
+  let week = 0, added = 0, removed = 0;
+  for (const [time, a, r] of data.activity) {
+    // Clock skew can date a commit in the future: count it as today.
+    const age = Math.max(0, today - dayNumber(new Date(time * 1000)));
+    if (age < DAYS) counts[DAYS - 1 - age]++;
+    if (age < 7) { week++; added += a; removed += r; }
+  }
+  $('today').textContent = counts[DAYS - 1];
+  $('week').textContent = week;
+  $('lines').textContent = '+' + added.toLocaleString('en') + ' −' + removed.toLocaleString('en');
+  const max = Math.max(1, ...counts);
+  $('spark').setAttribute('aria-label', 'Commits per day over 30 days, busiest day: ' + Math.max(...counts));
+  $('spark').replaceChildren(...counts.map((n, i) => {
+    const date = new Date();
+    date.setDate(date.getDate() - (DAYS - 1 - i));
+    const g = svg('g', {});
+    const title = svg('title', {});
+    title.textContent = date.toLocaleDateString('en', { month: 'short', day: 'numeric' }) +
+      ': ' + n + (n === 1 ? ' commit' : ' commits');
+    const x = i * 10 + 1, h = n ? Math.max(3, n / max * 31) : 0;
+    g.append(title, svg('rect', { class: 'hit', x: i * 10, y: 0, width: 10, height: 32 }),
+      svg('rect', { class: 'base', x, y: 31, width: 8, height: 1 }),
+      svg('rect', { class: 'bar', x, y: 32 - h, width: 8, height: h, rx: 2 }));
+    return g;
+  }));
+}
 function render() {
   if (!data) return;
+  renderStats();
   renderPicker();
   document.title = data.repo + ' · git log';
   $('title').textContent = data.repo;
@@ -358,6 +439,7 @@ function connect() {
   expanded.clear();
   fresh.clear();
   $('log').replaceChildren();
+  $('stats').hidden = true;
   $('error').textContent = '';
   $('status').textContent = 'Loading…';
   events = new EventSource('events?branch=' + encodeURIComponent(selected));
@@ -371,7 +453,8 @@ function connect() {
     fresh.clear();
     if (seen) commits.forEach((c) => seen.has(c.hash) || fresh.add(c.hash));
     if (next.commits) seen = new Set([...(seen ?? []), ...commits.map((c) => c.hash)]);
-    data = { ...next, commits, branches: next.branches ?? data?.branches };
+    data = { ...next, commits, branches: next.branches ?? data?.branches,
+      activity: next.activity ?? data?.activity };
     render();
   };
   events.onerror = () => { setLive(false); $('status').textContent = 'Connection lost'; };
