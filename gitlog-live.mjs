@@ -121,8 +121,9 @@ const page = `<!doctype html>
   :root { color-scheme: light dark;
     --bg: light-dark(#f6f7f9, #0f1115); --card: light-dark(#fff, #181b22);
     --muted: light-dark(#667, #8b93a3); --accent: light-dark(#2563eb, #7aa2f7); }
+  html { font-size: 115%; }
   body { margin: 0 auto; max-width: 60rem; padding: 1rem;
-    background: var(--bg); font: 15px/1.45 system-ui, sans-serif; }
+    background: var(--bg); font: .9375rem/1.45 system-ui, sans-serif; }
   h1 { font-size: 1.25rem; margin: 0; }
   .brand { display: flex; align-items: center; gap: .6rem; }
   .logo { width: 1.9rem; height: 1.9rem; color: var(--accent); fill: none; stroke: currentColor;
