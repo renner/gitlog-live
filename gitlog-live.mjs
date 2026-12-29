@@ -48,6 +48,19 @@ async function activity(ref) {
   return activityCache.get(tip);
 }
 
+// The kind of signature each commit carries, read from its raw header. Nothing is
+// verified, so this needs no keys and runs neither gpg nor ssh-keygen.
+const SIGNATURES = { 'SSH SIGNATURE': 'SSH signed', 'PGP SIGNATURE': 'GPG signed',
+  'PGP MESSAGE': 'GPG signed', 'SIGNED MESSAGE': 'X.509 signed' };
+async function signatures(tip) {
+  const out = await git('log', '--pretty=raw', '--no-abbrev-commit', '--no-decorate',
+    '--no-show-signature', '--date-order', `-n${LIMIT}`, tip, '--');
+  return new Map(out.split(/^commit /m).slice(1).map((record) => {
+    const armor = record.match(/^gpgsig(?:-sha256)? -----BEGIN (.+)-----$/m)?.[1];
+    return [record.slice(0, record.indexOf('\n')), armor && (SIGNATURES[armor] ?? 'signed')];
+  }));
+}
+
 // Omits `commits` if git fails, so the page keeps showing what it has.
 async function snapshot(selected) {
   const data = { repo: basename(repo) };
@@ -66,13 +79,17 @@ async function snapshot(selected) {
       data.commits = []; // no commits yet
       data.activity = [];
     } else {
-      const out = await git('log', '--date-order', `-n${LIMIT}`, '-z',
-        '--format=%h%x1f%an%x1f%ct%x1f%D%x1f%s', selected || 'HEAD', '--');
+      // Resolved once, so that all reads below see the same history.
+      const tip = (await git('rev-parse', '--verify', selected || 'HEAD')).trim();
+      const out = await git('log', '--no-show-signature', '--date-order', `-n${LIMIT}`, '-z',
+        '--format=%H%x1f%h%x1f%an%x1f%ct%x1f%D%x1f%s', tip, '--');
+      const signed = await signatures(tip);
       data.commits = out.split('\0').filter(Boolean).map((record) => {
-        const [hash, author, time, refs, subject] = record.split('\x1f');
-        return { hash, author, time: Number(time), subject, refs: refs ? refs.split(', ') : [] };
+        const [id, hash, author, time, refs, subject] = record.split('\x1f');
+        return { hash, author, time: Number(time), subject, refs: refs ? refs.split(', ') : [],
+          signature: signed.get(id) };
       });
-      data.activity = await activity(selected || 'HEAD');
+      data.activity = await activity(tip);
     }
   } catch (e) {
     data.error = (e.stderr || e.message).trim();
@@ -167,6 +184,9 @@ const page = `<!doctype html>
     border: 1px solid var(--accent); border-radius: 99px;
     color: var(--accent); font-size: .75rem; }
   code { color: var(--accent); }
+  .sig { padding: 0 .35rem; border: 1px solid; border-radius: 4px; font-size: .75rem;
+    white-space: nowrap; }
+  .sig.none { border-style: dashed; opacity: .7; }
   .expand { font: .8rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     color: var(--muted); letter-spacing: .04em; user-select: none; }
   .expand::before { content: '▸_ '; color: var(--accent); }
@@ -422,7 +442,9 @@ function render() {
     li.onclick = (e) => { if (!e.target.closest('.patch')) showPatch(c.hash); };
     top.append(...c.refs.map((r) => el('span', r, 'ref')), el('span', c.subject));
     const meta = el('div', '', 'meta');
-    meta.append(el('code', c.hash), ' · ' + c.author + ' · ' + ago(c.time));
+    const sig = el('span', c.signature ?? 'unsigned', c.signature ? 'sig' : 'sig none');
+    sig.title = c.signature ? 'Has a signature (not verified)' : 'No signature';
+    meta.append(el('code', c.hash), ' · ' + c.author + ' · ' + ago(c.time) + ' · ', sig);
     li.append(top, clickAction, meta);
     return li;
   }));
