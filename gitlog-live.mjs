@@ -3,8 +3,13 @@
 // Usage: node gitlog-live.mjs [path/to/repo]
 // Env: PORT (8417), HOST (127.0.0.1), INTERVAL (seconds, 30), LIMIT (100),
 //      GIT_TIMEOUT (seconds, 30)
+// Signatures are verified with git's settings: gpg.ssh.allowedSignersFile and
+// your GPG keyring.
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { devNull } from 'node:os';
 import { basename, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -48,17 +53,70 @@ async function activity(ref) {
   return activityCache.get(tip);
 }
 
-// The kind of signature each commit carries, read from its raw header. Nothing is
-// verified, so this needs no keys and runs neither gpg nor ssh-keygen.
-const SIGNATURES = { 'SSH SIGNATURE': 'SSH signed', 'PGP SIGNATURE': 'GPG signed',
-  'PGP MESSAGE': 'GPG signed', 'SIGNED MESSAGE': 'X.509 signed' };
+// The kind of signature each commit carries, read from its raw header. git's own
+// %G? can't tell: it says "no signature" for SSH ones it is unable to check.
+const SIGNATURES = { 'SSH SIGNATURE': 'SSH', 'PGP SIGNATURE': 'GPG',
+  'PGP MESSAGE': 'GPG', 'SIGNED MESSAGE': 'X.509' };
 async function signatures(tip) {
   const out = await git('log', '--pretty=raw', '--no-abbrev-commit', '--no-decorate',
     '--no-show-signature', '--date-order', `-n${LIMIT}`, tip, '--');
   return new Map(out.split(/^commit /m).slice(1).map((record) => {
     const armor = record.match(/^gpgsig(?:-sha256)? -----BEGIN (.+)-----$/m)?.[1];
-    return [record.slice(0, record.indexOf('\n')), armor && (SIGNATURES[armor] ?? 'signed')];
+    return [record.slice(0, record.indexOf('\n')), armor && (SIGNATURES[armor] ?? 'other')];
   }));
+}
+
+// Principals may be a comma-separated list with wildcards; GPG gives "Name <email>".
+const signerMatches = (signer, email) => signer.split(',').some((principal) => {
+  const pattern = (principal.match(/<(.*)>/)?.[1] ?? principal).trim()
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  return new RegExp(`^${pattern}$`, 'i').test(email);
+});
+
+// git names only the first identity of a key; these are all of them.
+async function identities(fingerprint, signers) {
+  if (fingerprint.startsWith('SHA256:')) { // SSH: every signers line with this key
+    const print = (key) => 'SHA256:' + createHash('sha256').update(Buffer.from(key, 'base64'))
+      .digest('base64').replace(/=+$/, '');
+    return signers.split('\n').map((line) => line.trim().split(/\s+/))
+      .filter(([first, ...rest]) => !first.startsWith('#') &&
+        rest.some((field) => field.startsWith('AAAA') && print(field) === fingerprint))
+      .map(([first]) => first.replaceAll('"', ''));
+  }
+  const gpg = (await git('config', '--get', 'gpg.program').catch(() => '')).trim() || 'gpg';
+  const { stdout } = await run(gpg, ['--with-colons', '--list-keys', fingerprint],
+    { timeout: GIT_TIMEOUT * 1000 }).catch(() => ({ stdout: '' }));
+  return stdout.split('\n').map((line) => line.split(':'))
+    .filter((f) => f[0] === 'uid' && f[1] !== 'r').map((f) => f[9]);
+}
+
+const checks = new Map(); // hash -> { status, signer, mismatch }
+let checksVersion = '';
+async function verify(hashes) {
+  const file = (await git('config', '--type=path', '--get', 'gpg.ssh.allowedSignersFile')
+    .catch(() => '')).trim();
+  const signers = file ? await readFile(resolve(repo, file), 'utf8').catch(() => '') : '';
+  // Recheck when the signers file changes, and every 5 minutes for keyring changes and expiry.
+  const version = [file, signers, Math.floor(Date.now() / 300_000)].join('\0');
+  if (version !== checksVersion) { checks.clear(); checksVersion = version; }
+  // Without a signers file git checks no SSH signature at all. With an empty one
+  // it still tells a good signature from a bad one.
+  const config = file ? [] : ['-c', `gpg.ssh.allowedSignersFile=${devNull}`];
+  const results = new Map(hashes.filter((h) => checks.has(h)).map((h) => [h, checks.get(h)]));
+  const todo = hashes.filter((h) => !results.has(h));
+  for (let i = 0; i < todo.length; i += 200) { // keeps the command line short
+    const out = await git(...config, 'log', '--no-walk', '--no-show-signature', '-z',
+      '--format=%H%x1f%G?%x1f%ce%x1f%GF%x1f%GS', ...todo.slice(i, i + 200), '--');
+    for (const record of out.split('\0').filter(Boolean)) {
+      const [id, status, email, fingerprint, signer] = record.split('\x1f');
+      const mismatch = status === 'G' && !signerMatches(signer, email) &&
+        !(await identities(fingerprint, signers)).some((name) => signerMatches(name, email));
+      const result = { status, signer, mismatch };
+      checks.set(id, result);
+      results.set(id, result);
+    }
+  }
+  return results;
 }
 
 // Omits `commits` if git fails, so the page keeps showing what it has.
@@ -84,10 +142,13 @@ async function snapshot(selected) {
       const out = await git('log', '--no-show-signature', '--date-order', `-n${LIMIT}`, '-z',
         '--format=%H%x1f%h%x1f%an%x1f%ct%x1f%D%x1f%s', tip, '--');
       const signed = await signatures(tip);
+      // A failed check must not cost us the commit list.
+      const verified = await verify([...signed].filter(([, type]) => type).map(([id]) => id))
+        .catch(() => new Map());
       data.commits = out.split('\0').filter(Boolean).map((record) => {
         const [id, hash, author, time, refs, subject] = record.split('\x1f');
         return { hash, author, time: Number(time), subject, refs: refs ? refs.split(', ') : [],
-          signature: signed.get(id) };
+          signature: signed.get(id) && { type: signed.get(id), ...verified.get(id) } };
       });
       data.activity = await activity(tip);
     }
@@ -185,7 +246,10 @@ const page = `<!doctype html>
     color: var(--accent); font-size: .75rem; }
   code { color: var(--accent); }
   .sig { padding: 0 .35rem; border: 1px solid; border-radius: 4px; font-size: .75rem;
-    white-space: nowrap; }
+  }
+  .sig.good { color: light-dark(#1a7f37, #3fb950); }
+  .sig.warn { color: light-dark(#9a6700, #d29922); }
+  .sig.bad { color: light-dark(#cf222e, #f85149); font-weight: 600; }
   .sig.none { border-style: dashed; opacity: .7; }
   .expand { font: .8rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     color: var(--muted); letter-spacing: .04em; user-select: none; }
@@ -425,6 +489,23 @@ function renderStats() {
     return g;
   }));
 }
+// Returns [label, class, tooltip]; the status letters are those of git's %G?.
+function describeSignature(s) {
+  if (!s) return ['unsigned', 'none', 'No signature'];
+  const { type, status, signer, mismatch } = s;
+  if (status === 'G') {
+    return mismatch
+      ? ['⚠ ' + type + ' verified, signer ' + signer, 'warn', 'The signer is not the committer']
+      : ['✓ ' + type + ' verified, ' + signer, 'good', 'Valid signature from a trusted key'];
+  }
+  if (status === 'B') return ['✗ bad ' + type + ' signature', 'bad', 'The signature does not match the commit'];
+  if (status === 'U') {
+    return [type + ' signed, key not trusted', '', 'Valid signature, but nothing says whose key it is'];
+  }
+  const problem = { X: 'signature expired', Y: 'key expired', R: 'key revoked' }[status];
+  if (problem) return ['⚠ ' + type + ' ' + problem, 'warn', 'Signed by ' + signer];
+  return [type + " signed, can't check", '', 'Missing public key or verification tool'];
+}
 function render() {
   if (!data) return;
   renderStats();
@@ -442,8 +523,9 @@ function render() {
     li.onclick = (e) => { if (!e.target.closest('.patch')) showPatch(c.hash); };
     top.append(...c.refs.map((r) => el('span', r, 'ref')), el('span', c.subject));
     const meta = el('div', '', 'meta');
-    const sig = el('span', c.signature ?? 'unsigned', c.signature ? 'sig' : 'sig none');
-    sig.title = c.signature ? 'Has a signature (not verified)' : 'No signature';
+    const [label, cls, title] = describeSignature(c.signature);
+    const sig = el('span', label, 'sig ' + cls);
+    sig.title = title;
     meta.append(el('code', c.hash), ' · ' + c.author + ' · ' + ago(c.time) + ' · ', sig);
     li.append(top, clickAction, meta);
     return li;
